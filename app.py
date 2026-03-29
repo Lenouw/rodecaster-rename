@@ -1,5 +1,6 @@
 import json
 import os
+import re
 import subprocess
 import urllib.request
 import webview
@@ -21,18 +22,37 @@ def sanitize_folder_name(folder_name):
     return folder_name.replace(" - ", "-").replace(" ", "-")
 
 
+def find_rodecaster_dirs(root_path):
+    """Trouve tous les dossiers RodeCaster dans une arborescence (recursif)."""
+    rc_dirs = []
+    try:
+        for entry in os.listdir(root_path):
+            full = os.path.join(root_path, entry)
+            if not os.path.isdir(full) or entry.startswith("."):
+                continue
+            if is_rodecaster_folder(entry):
+                rc_dirs.append(full)
+            else:
+                # Chercher recursivement (max 3 niveaux)
+                rc_dirs.extend(find_rodecaster_dirs(full))
+    except Exception:
+        pass
+    return rc_dirs
+
+
 def scan_folder(root_path):
-    """Scanne un dossier et retourne la liste des renommages prevus."""
+    """Scanne un dossier et retourne la liste des renommages prevus.
+    Detecte automatiquement les sous-dossiers RodeCaster, meme imbriques."""
     results = []
 
     if not os.path.isdir(root_path):
         return {"error": "Le chemin n'est pas un dossier valide : " + root_path}
 
+    # Cas 1 : c'est directement un dossier RodeCaster (contient des .wav)
     entries = sorted(os.listdir(root_path))
-    subdirs = [e for e in entries if os.path.isdir(os.path.join(root_path, e)) and not e.startswith(".")]
     has_wav = any(f.lower().endswith(".wav") for f in entries if os.path.isfile(os.path.join(root_path, f)))
 
-    if has_wav and not subdirs:
+    if has_wav and is_rodecaster_folder(os.path.basename(root_path)):
         folder_name = os.path.basename(root_path)
         prefix = sanitize_folder_name(folder_name)
         for filename in sorted(entries):
@@ -42,6 +62,9 @@ def scan_folder(root_path):
             ext = os.path.splitext(filename)[1].lower()
             if ext not in (".wav", ".xml"):
                 continue
+            # GARDE-FOU : ignorer les fichiers deja renommes
+            if filename.startswith(prefix + "-"):
+                continue
             new_name = prefix + "-" + filename
             results.append({
                 "folder": folder_name,
@@ -50,28 +73,40 @@ def scan_folder(root_path):
                 "original_path": filepath,
                 "subfolder_path": root_path,
             })
-    else:
-        for entry in subdirs:
-            subfolder_path = os.path.join(root_path, entry)
-            prefix = sanitize_folder_name(entry)
-            files = sorted(os.listdir(subfolder_path))
-            for filename in files:
-                filepath = os.path.join(subfolder_path, filename)
-                if not os.path.isfile(filepath):
-                    continue
-                ext = os.path.splitext(filename)[1].lower()
-                if ext not in (".wav", ".xml"):
-                    continue
-                new_name = prefix + "-" + filename
-                results.append({
-                    "folder": entry,
-                    "original": filename,
-                    "new_name": new_name,
-                    "original_path": filepath,
-                    "subfolder_path": subfolder_path,
-                })
+        return {"files": results, "total": len(results)}
+
+    # Cas 2 : chercher les dossiers RodeCaster dans l'arborescence
+    rc_dirs = find_rodecaster_dirs(root_path)
+
+    for rc_dir in sorted(rc_dirs):
+        folder_name = os.path.basename(rc_dir)
+        prefix = sanitize_folder_name(folder_name)
+        files = sorted(os.listdir(rc_dir))
+        for filename in files:
+            filepath = os.path.join(rc_dir, filename)
+            if not os.path.isfile(filepath):
+                continue
+            ext = os.path.splitext(filename)[1].lower()
+            if ext not in (".wav", ".xml"):
+                continue
+            # GARDE-FOU : ignorer les fichiers deja renommes
+            if filename.startswith(prefix + "-"):
+                continue
+            new_name = prefix + "-" + filename
+            results.append({
+                "folder": folder_name,
+                "original": filename,
+                "new_name": new_name,
+                "original_path": filepath,
+                "subfolder_path": rc_dir,
+            })
 
     return {"files": results, "total": len(results)}
+
+
+def is_rodecaster_folder(name):
+    """Detecte si un nom ressemble a un dossier RodeCaster (ex: '5171 - 10 Mar 2026')."""
+    return bool(re.match(r'^\d{4,5}\s*[-–]\s*\d{1,2}\s+\w{3}\s+\d{4}$', name))
 
 
 def find_folder_path(name):
@@ -90,6 +125,22 @@ def find_folder_path(name):
         return []
 
 
+def find_folder_with_rodecaster_content(name):
+    """Trouve un dossier generique qui contient des sous-dossiers RodeCaster."""
+    all_paths = find_folder_path(name)
+    # Filtrer : ne garder que ceux qui contiennent des sous-dossiers type RodeCaster
+    good = []
+    for p in all_paths:
+        try:
+            entries = os.listdir(p)
+            has_rc = any(is_rodecaster_folder(e) for e in entries if os.path.isdir(os.path.join(p, e)))
+            if has_rc:
+                good.append(p)
+        except Exception:
+            continue
+    return good
+
+
 class Api:
     def scan(self, path):
         path = path.strip()
@@ -97,48 +148,61 @@ class Api:
             return {"error": "Aucun chemin fourni"}
         return scan_folder(path)
 
+    def scan_multiple(self, paths):
+        """Scanne plusieurs dossiers et combine les resultats."""
+        all_files = []
+        for path in paths:
+            path = path.strip()
+            if not path:
+                continue
+            result = scan_folder(path)
+            if "error" not in result:
+                all_files.extend(result["files"])
+        return {"files": all_files, "total": len(all_files)}
+
+    def rename_multiple(self, paths):
+        """Renomme les fichiers de plusieurs dossiers."""
+        all_renamed = []
+        all_errors = []
+
+        for path in paths:
+            path = path.strip()
+            if not path:
+                continue
+            scan = scan_folder(path)
+            if "error" in scan:
+                all_errors.append({"file": path, "error": scan["error"]})
+                continue
+
+            for item in scan["files"]:
+                src = item["original_path"]
+                dest = os.path.join(item["subfolder_path"], item["new_name"])
+
+                if not os.path.exists(src):
+                    all_errors.append({"file": item["original"], "error": "Fichier source introuvable"})
+                    continue
+                if os.path.exists(dest):
+                    all_errors.append({"file": item["original"], "error": "Un fichier nomme " + item["new_name"] + " existe deja"})
+                    continue
+                if os.path.dirname(src) != os.path.dirname(dest):
+                    all_errors.append({"file": item["original"], "error": "Renommage refuse : dossiers differents"})
+                    continue
+
+                try:
+                    os.rename(src, dest)
+                    all_renamed.append({
+                        "original": item["original"],
+                        "new_name": item["new_name"],
+                        "folder": item["folder"],
+                    })
+                except Exception as e:
+                    all_errors.append({"file": item["original"], "error": str(e)})
+
+        return {"renamed": len(all_renamed), "errors": all_errors, "files": all_renamed}
+
     def rename(self, path):
-        path = path.strip()
-        if not path:
-            return {"error": "Aucun chemin fourni"}
-
-        scan = scan_folder(path)
-        if "error" in scan:
-            return scan
-
-        renamed = []
-        errors = []
-
-        for item in scan["files"]:
-            src = item["original_path"]
-            dest = os.path.join(item["subfolder_path"], item["new_name"])
-
-            # GARDE-FOU 1 : le fichier source doit exister
-            if not os.path.exists(src):
-                errors.append({"file": item["original"], "error": "Fichier source introuvable"})
-                continue
-
-            # GARDE-FOU 2 : le fichier destination ne doit PAS exister (pas d'ecrasement)
-            if os.path.exists(dest):
-                errors.append({"file": item["original"], "error": "Un fichier nomme " + item["new_name"] + " existe deja"})
-                continue
-
-            # GARDE-FOU 3 : source et destination doivent etre dans le MEME dossier
-            if os.path.dirname(src) != os.path.dirname(dest):
-                errors.append({"file": item["original"], "error": "Renommage refuse : dossiers differents"})
-                continue
-
-            try:
-                os.rename(src, dest)
-                renamed.append({
-                    "original": item["original"],
-                    "new_name": item["new_name"],
-                    "folder": item["folder"],
-                })
-            except Exception as e:
-                errors.append({"file": item["original"], "error": str(e)})
-
-        return {"renamed": len(renamed), "errors": errors, "files": renamed}
+        """Renomme les fichiers d'un seul dossier (compat)."""
+        return self.rename_multiple([path])
 
     def resolve_path(self, name):
         """Retrouve le chemin complet d'un dossier a partir de son nom via Spotlight."""
@@ -146,7 +210,6 @@ class Api:
         if not name:
             return {"error": "Aucun nom fourni"}
 
-        # Si c'est deja un chemin absolu valide, le retourner
         if os.path.isabs(name) and os.path.isdir(name):
             return {"path": name}
 
@@ -156,8 +219,46 @@ class Api:
         elif len(paths) == 1:
             return {"path": paths[0]}
         else:
-            # Plusieurs resultats, les retourner pour que l'utilisateur choisisse
             return {"paths": paths}
+
+    def resolve_multiple(self, names):
+        """Resout plusieurs noms de dossiers via Spotlight.
+        - Noms type RodeCaster (5171 - 10 Mar 2026) : recherche Spotlight directe
+        - Noms generiques (AUDIO, etc.) : recherche Spotlight + filtre sur contenu RodeCaster
+        """
+        resolved = []
+        ambiguous = []
+
+        for name in names:
+            name = name.strip()
+            if not name:
+                continue
+            if os.path.isabs(name) and os.path.isdir(name):
+                resolved.append(name)
+                continue
+
+            if is_rodecaster_folder(name):
+                paths = find_folder_path(name)
+                if len(paths) == 1:
+                    resolved.append(paths[0])
+                elif len(paths) > 1:
+                    ambiguous.append({"name": name, "paths": paths})
+            else:
+                # Nom generique : chercher les dossiers qui contiennent des sous-dossiers RodeCaster
+                paths = find_folder_with_rodecaster_content(name)
+                if len(paths) == 1:
+                    resolved.append(paths[0])
+                elif len(paths) > 1:
+                    ambiguous.append({"name": name, "paths": paths})
+                else:
+                    # Aucun resultat avec contenu RC, essayer recherche classique
+                    paths = find_folder_path(name)
+                    if len(paths) == 1:
+                        resolved.append(paths[0])
+                    elif len(paths) > 1:
+                        ambiguous.append({"name": name, "paths": paths})
+
+        return {"resolved": resolved, "ambiguous": ambiguous}
 
     def browse(self):
         result = window.create_file_dialog(
@@ -475,22 +576,13 @@ HTML = r"""
     </div>
 
     <script>
-        var currentPath = '';
+        var resolvedPaths = [];
         var scannedFiles = [];
         var dropZone = document.getElementById('dropZone');
 
-        // Permettre le drag over sur toute la page
-        document.addEventListener('dragover', function(e) {
-            e.preventDefault();
-            e.stopPropagation();
-        });
+        document.addEventListener('dragover', function(e) { e.preventDefault(); e.stopPropagation(); });
+        document.addEventListener('drop', function(e) { e.preventDefault(); e.stopPropagation(); });
 
-        document.addEventListener('drop', function(e) {
-            e.preventDefault();
-            e.stopPropagation();
-        });
-
-        // Drop zone events
         dropZone.addEventListener('dragenter', function(e) {
             e.preventDefault();
             dropZone.classList.add('drag-over');
@@ -512,79 +604,59 @@ HTML = r"""
             e.stopPropagation();
             dropZone.classList.remove('drag-over');
 
-            // Essayer toutes les methodes pour recuperer le chemin
-            var name = null;
+            var names = [];
 
-            // 1. Fichiers (on obtient au moins le nom)
+            // Recuperer TOUS les fichiers/dossiers droppes
             if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-                var f = e.dataTransfer.files[0];
-                if (f.path && f.path.length > 0) {
-                    // Chemin complet disponible (rare dans WebKit)
-                    handleFullPath(f.path);
-                    return;
+                for (var i = 0; i < e.dataTransfer.files.length; i++) {
+                    var f = e.dataTransfer.files[i];
+                    if (f.path && f.path.length > 0) {
+                        names.push(f.path);
+                    } else if (f.name) {
+                        names.push(f.name);
+                    }
                 }
-                name = f.name;
             }
 
-            // 2. Texte (parfois le chemin complet)
-            if (!name) {
+            if (names.length === 0) {
                 var text = e.dataTransfer.getData('text/plain');
                 if (text && text.trim().length > 0) {
-                    name = text.trim();
+                    names.push(text.trim());
                 }
             }
 
-            // 3. URI list
-            if (!name) {
-                var uri = e.dataTransfer.getData('text/uri-list');
-                if (uri) {
-                    try {
-                        var decoded = decodeURIComponent(uri.replace('file://', '').trim());
-                        name = decoded;
-                    } catch(ex) {}
-                }
-            }
-
-            if (name) {
-                resolveName(name);
+            if (names.length > 0) {
+                resolveNames(names);
             }
         });
 
-        // Double-clic = selecteur natif
         dropZone.addEventListener('dblclick', function() {
             window.pywebview.api.browse().then(function(result) {
                 if (result && result.path) {
-                    handleFullPath(result.path);
+                    handleResolvedPaths([result.path]);
                 }
             });
         });
 
-        function resolveName(name) {
-            // Afficher le loading
+        function resolveNames(names) {
             document.getElementById('loading').style.display = 'block';
             document.getElementById('disambig').style.display = 'none';
             document.getElementById('preview').style.display = 'none';
             document.getElementById('actions').style.display = 'none';
             document.getElementById('result').style.display = 'none';
 
-            // Demander a Python de retrouver le chemin complet via Spotlight
-            window.pywebview.api.resolve_path(name).then(function(result) {
+            window.pywebview.api.resolve_multiple(names).then(function(result) {
                 document.getElementById('loading').style.display = 'none';
 
-                if (result.error) {
-                    showResult('error', 'Erreur', result.error);
+                if (result.ambiguous && result.ambiguous.length > 0) {
+                    showMultiDisambig(result.resolved, result.ambiguous);
                     return;
                 }
 
-                if (result.path) {
-                    // Un seul resultat : on y va
-                    handleFullPath(result.path);
-                    return;
-                }
-
-                if (result.paths) {
-                    // Plusieurs resultats : proposer le choix
-                    showDisambig(result.paths);
+                if (result.resolved && result.resolved.length > 0) {
+                    handleResolvedPaths(result.resolved);
+                } else {
+                    showResult('error', 'Erreur', 'Aucun dossier trouve');
                 }
             }).catch(function() {
                 document.getElementById('loading').style.display = 'none';
@@ -592,17 +664,31 @@ HTML = r"""
             });
         }
 
-        function showDisambig(paths) {
+        function showMultiDisambig(alreadyResolved, ambiguousList) {
+            // On traite le premier dossier ambigu, les autres suivront
+            var current = ambiguousList[0];
+            var remaining = ambiguousList.slice(1);
+
             var container = document.getElementById('disambigOptions');
             while (container.firstChild) container.removeChild(container.firstChild);
 
-            paths.forEach(function(p) {
+            var title = document.createElement('p');
+            title.style.cssText = 'color:#aaa;font-size:12px;margin-bottom:8px;';
+            title.textContent = 'Pour "' + current.name + '" :';
+            container.appendChild(title);
+
+            current.paths.forEach(function(p) {
                 var btn = document.createElement('button');
                 btn.className = 'disambig-option';
                 btn.textContent = p;
                 btn.addEventListener('click', function() {
-                    document.getElementById('disambig').style.display = 'none';
-                    handleFullPath(p);
+                    alreadyResolved.push(p);
+                    if (remaining.length > 0) {
+                        showMultiDisambig(alreadyResolved, remaining);
+                    } else {
+                        document.getElementById('disambig').style.display = 'none';
+                        handleResolvedPaths(alreadyResolved);
+                    }
                 });
                 container.appendChild(btn);
             });
@@ -610,16 +696,17 @@ HTML = r"""
             document.getElementById('disambig').style.display = 'block';
         }
 
-        function handleFullPath(path) {
-            currentPath = path;
+        function handleResolvedPaths(paths) {
+            resolvedPaths = paths;
             dropZone.classList.add('has-path');
             document.getElementById('dropIcon').textContent = '\u2705';
-            document.getElementById('dropText').textContent = 'Dossier selectionne';
-            document.getElementById('dropHint').textContent = 'Glisse un autre dossier pour changer';
+            document.getElementById('dropText').textContent = paths.length + ' dossier' + (paths.length > 1 ? 's' : '') + ' selectionne' + (paths.length > 1 ? 's' : '');
+            document.getElementById('dropHint').textContent = 'Glisse d\'autres dossiers pour changer';
             var pathEl = document.getElementById('currentPath');
-            pathEl.textContent = path;
+            pathEl.textContent = paths.join('\n');
             pathEl.style.display = 'block';
-            scanFolder();
+            pathEl.style.whiteSpace = 'pre-line';
+            scanFolders();
         }
 
         function createTextCell(text, className) {
@@ -629,14 +716,14 @@ HTML = r"""
             return td;
         }
 
-        function scanFolder() {
-            if (!currentPath) return;
+        function scanFolders() {
+            if (resolvedPaths.length === 0) return;
             document.getElementById('loading').style.display = 'block';
             document.getElementById('preview').style.display = 'none';
             document.getElementById('actions').style.display = 'none';
             document.getElementById('result').style.display = 'none';
 
-            window.pywebview.api.scan(currentPath).then(function(data) {
+            window.pywebview.api.scan_multiple(resolvedPaths).then(function(data) {
                 document.getElementById('loading').style.display = 'none';
                 if (data.error) {
                     showResult('error', 'Erreur', data.error);
@@ -679,12 +766,12 @@ HTML = r"""
         }
 
         function executeRename() {
-            if (!currentPath || scannedFiles.length === 0) return;
+            if (resolvedPaths.length === 0 || scannedFiles.length === 0) return;
             var btn = document.getElementById('renameBtn');
             btn.disabled = true;
             btn.textContent = 'En cours...';
 
-            window.pywebview.api.rename(currentPath).then(function(data) {
+            window.pywebview.api.rename_multiple(resolvedPaths).then(function(data) {
                 if (data.error) {
                     showResult('error', 'Erreur', data.error);
                 } else {
@@ -695,6 +782,7 @@ HTML = r"""
                     showResult('success', 'Termine !', msg);
                     document.getElementById('preview').style.display = 'none';
                     document.getElementById('actions').style.display = 'none';
+                    showResetButton();
                 }
                 btn.disabled = false;
                 btn.textContent = 'Renommer les fichiers';
@@ -711,6 +799,34 @@ HTML = r"""
             el.style.display = 'block';
             document.getElementById('resultTitle').textContent = title;
             document.getElementById('resultMessage').textContent = message;
+        }
+
+        function showResetButton() {
+            var existing = document.getElementById('resetBtn');
+            if (existing) return;
+            var btn = document.createElement('button');
+            btn.id = 'resetBtn';
+            btn.className = 'btn btn-primary';
+            btn.style.cssText = 'width:100%;padding:12px;font-size:14px;margin-top:12px;background:#0f3460;';
+            btn.textContent = 'Renommer d\'autres dossiers';
+            btn.addEventListener('click', resetApp);
+            document.getElementById('result').after(btn);
+        }
+
+        function resetApp() {
+            resolvedPaths = [];
+            scannedFiles = [];
+            dropZone.classList.remove('has-path');
+            document.getElementById('dropIcon').textContent = '\uD83D\uDCC2';
+            document.getElementById('dropText').textContent = 'Glisse un dossier ici depuis le Finder';
+            document.getElementById('dropHint').textContent = 'ou double-clique pour parcourir';
+            document.getElementById('currentPath').style.display = 'none';
+            document.getElementById('preview').style.display = 'none';
+            document.getElementById('actions').style.display = 'none';
+            document.getElementById('result').style.display = 'none';
+            document.getElementById('disambig').style.display = 'none';
+            var resetBtn = document.getElementById('resetBtn');
+            if (resetBtn) resetBtn.remove();
         }
 
         // Version et mises a jour

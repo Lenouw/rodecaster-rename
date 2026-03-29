@@ -1,0 +1,5 @@
+#!/bin/bash
+# Lancer RodeCaster Rename
+APP_DIR="/Users/florianbonin/CosyCosa Dropbox/Flo bip/Files PRO/CLAUDE CODE/RodeCaster Rename"
+cd "$APP_DIR"
+exec /usr/bin/python3 "$APP_DIR/app.py"
