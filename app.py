@@ -2,18 +2,34 @@ import json
 import os
 import re
 import subprocess
+import sys
 import urllib.request
 import webview
 
 REPO = "Lenouw/rodecaster-rename"
-VERSION_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "VERSION")
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+VERSION_FILE = os.path.join(APP_DIR, "VERSION")
+
+
+def log(msg):
+    """Log vers stderr pour le debug."""
+    print("[RodeCaster Rename] " + msg, file=sys.stderr)
+
+
+def parse_version(v):
+    """Parse '1.2.3' en tuple (1, 2, 3). Retourne (0,0,0) si invalide."""
+    try:
+        return tuple(int(x) for x in v.strip().split("."))
+    except (ValueError, AttributeError):
+        return (0, 0, 0)
 
 
 def get_local_version():
     try:
         with open(VERSION_FILE) as f:
             return f.read().strip()
-    except Exception:
+    except Exception as e:
+        log("Impossible de lire VERSION : " + str(e))
         return "0.0.0"
 
 
@@ -22,8 +38,10 @@ def sanitize_folder_name(folder_name):
     return folder_name.replace(" - ", "-").replace(" ", "-")
 
 
-def find_rodecaster_dirs(root_path):
-    """Trouve tous les dossiers RodeCaster dans une arborescence (recursif)."""
+def find_rodecaster_dirs(root_path, max_depth=5):
+    """Trouve tous les dossiers RodeCaster dans une arborescence (recursif, max 5 niveaux)."""
+    if max_depth <= 0:
+        return []
     rc_dirs = []
     try:
         for entry in os.listdir(root_path):
@@ -33,10 +51,11 @@ def find_rodecaster_dirs(root_path):
             if is_rodecaster_folder(entry):
                 rc_dirs.append(full)
             else:
-                # Chercher recursivement (max 3 niveaux)
-                rc_dirs.extend(find_rodecaster_dirs(full))
-    except Exception:
-        pass
+                rc_dirs.extend(find_rodecaster_dirs(full, max_depth - 1))
+    except PermissionError:
+        log("Permission refusee : " + root_path)
+    except OSError as e:
+        log("Erreur scan dossier " + root_path + " : " + str(e))
     return rc_dirs
 
 
@@ -106,7 +125,7 @@ def scan_folder(root_path):
 
 def is_rodecaster_folder(name):
     """Detecte si un nom ressemble a un dossier RodeCaster (ex: '5171 - 10 Mar 2026')."""
-    return bool(re.match(r'^\d{4,5}\s*[-–]\s*\d{1,2}\s+\w{3}\s+\d{4}$', name))
+    return bool(re.match(r'^\d{4,5}\s*[-\u2013]\s*\d{1,2}\s+[A-Za-z]{3}\s+\d{4}$', name))
 
 
 def find_folder_path(name):
@@ -121,7 +140,11 @@ def find_folder_path(name):
             if p and os.path.isdir(p) and os.path.basename(p) == name
         ]
         return paths
-    except Exception:
+    except subprocess.TimeoutExpired:
+        log("Spotlight timeout pour : " + name)
+        return []
+    except Exception as e:
+        log("Erreur Spotlight : " + str(e))
         return []
 
 
@@ -136,12 +159,19 @@ def find_folder_with_rodecaster_content(name):
             has_rc = any(is_rodecaster_folder(e) for e in entries if os.path.isdir(os.path.join(p, e)))
             if has_rc:
                 good.append(p)
-        except Exception:
+        except (PermissionError, OSError) as e:
+            log("Impossible de lister " + p + " : " + str(e))
             continue
     return good
 
 
 class Api:
+    def __init__(self):
+        self._window = None
+
+    def set_window(self, win):
+        self._window = win
+
     def scan(self, path):
         path = path.strip()
         if not path:
@@ -178,6 +208,7 @@ class Api:
                 src = item["original_path"]
                 dest = os.path.join(item["subfolder_path"], item["new_name"])
 
+                # Pre-checks (pour le feedback utilisateur)
                 if not os.path.exists(src):
                     all_errors.append({"file": item["original"], "error": "Fichier source introuvable"})
                     continue
@@ -188,6 +219,7 @@ class Api:
                     all_errors.append({"file": item["original"], "error": "Renommage refuse : dossiers differents"})
                     continue
 
+                # Rename avec gestion defensive des races (Dropbox sync, etc.)
                 try:
                     os.rename(src, dest)
                     all_renamed.append({
@@ -195,7 +227,13 @@ class Api:
                         "new_name": item["new_name"],
                         "folder": item["folder"],
                     })
-                except Exception as e:
+                except FileNotFoundError:
+                    all_errors.append({"file": item["original"], "error": "Fichier disparu avant renommage (sync Dropbox ?)"})
+                except FileExistsError:
+                    all_errors.append({"file": item["original"], "error": "Fichier destination cree entre-temps"})
+                except PermissionError:
+                    all_errors.append({"file": item["original"], "error": "Permission refusee"})
+                except OSError as e:
                     all_errors.append({"file": item["original"], "error": str(e)})
 
         return {"renamed": len(all_renamed), "errors": all_errors, "files": all_renamed}
@@ -261,7 +299,7 @@ class Api:
         return {"resolved": resolved, "ambiguous": ambiguous}
 
     def browse(self):
-        result = window.create_file_dialog(
+        result = self._window.create_file_dialog(
             webview.FOLDER_DIALOG,
             directory=os.path.expanduser("~"),
         )
@@ -281,7 +319,13 @@ class Api:
             with urllib.request.urlopen(req, timeout=5) as resp:
                 remote = resp.read().decode().strip()
 
-            if remote != local:
+            remote_v = parse_version(remote)
+            local_v = parse_version(local)
+
+            if remote_v == (0, 0, 0):
+                return {"error": "Version distante invalide : " + remote}
+
+            if remote_v > local_v:
                 return {
                     "update_available": True,
                     "local_version": local,
@@ -335,6 +379,11 @@ HTML = r"""
             padding: 32px 20px;
             -webkit-user-select: none;
             user-select: none;
+        }
+
+        .current-path, .result p, .disambig-option, .new-name, .original-name {
+            -webkit-user-select: text;
+            user-select: text;
         }
 
         h1 { font-size: 24px; font-weight: 700; color: #fff; margin-bottom: 4px; }
@@ -903,4 +952,5 @@ if __name__ == "__main__":
         height=700,
         resizable=True,
     )
+    api.set_window(window)
     webview.start(debug=False)
