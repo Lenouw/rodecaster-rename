@@ -11,9 +11,22 @@ RodeCaster Rename — Application macOS native qui renomme automatiquement les f
 - GitHub : https://github.com/Lenouw/rodecaster-rename
 
 ## Derniere mise a jour
-2026-03-29 16:45
+2026-03-29 17:30
 
 ## Ce qu'on a fait
+- [2026-03-29] v1.2.0 — Code review complet avec 8 corrections :
+  1. Recursion limitee a max_depth=5 dans find_rodecaster_dirs()
+  2. Exceptions specifiques dans rename_multiple (FileNotFoundError, FileExistsError, PermissionError) — fix TOCTOU
+  3. Fonction log() vers stderr + logging dans les fonctions Spotlight
+  4. parse_version() pour comparaison semantique des versions (tuple d'entiers)
+  5. Info.plist synchronise a 1.2.0
+  6. Regex plus stricte : [A-Za-z]{3} au lieu de \w{3} pour les mois
+  7. CSS user-select:text sur .current-path, .result p, .disambig-option, .new-name, .original-name
+  8. Api.set_window() remplace la variable globale window
+  - Committe et pousse sur GitHub (commit 32be353)
+  - App reconstruite dans /Applications
+
+
 - [2026-03-29] v1.1.0 — Version complete et fonctionnelle :
   - App pywebview avec drag & drop depuis le Finder
   - Resolution intelligente via Spotlight : noms RodeCaster (5171 - 10 Mar 2026) trouves directement, noms generiques (AUDIO, etc.) filtres par contenu RodeCaster
@@ -32,7 +45,7 @@ RodeCaster Rename — Application macOS native qui renomme automatiquement les f
 - [2026-03-29] Initialisation du projet
 
 ## Ou on en est
-L'application est **complete et fonctionnelle** (v1.1.0). Installee dans `/Applications/RodeCaster Rename.app`. Le repo GitHub est a jour. L'utilisateur a teste avec succes sur ses vrais dossiers RodeCaster, y compris des fichiers Dropbox online-only et des dossiers deja partiellement renommes.
+L'application est **complete et fonctionnelle** (v1.2.0). Installee dans `/Applications/RodeCaster Rename.app`. Le repo GitHub est a jour (commit 32be353). Tous les bugs identifies en code review sont corriges. L'utilisateur a teste avec succes sur ses vrais dossiers RodeCaster, y compris des fichiers Dropbox online-only et des dossiers deja partiellement renommes.
 
 ## Architecture et decisions
 
